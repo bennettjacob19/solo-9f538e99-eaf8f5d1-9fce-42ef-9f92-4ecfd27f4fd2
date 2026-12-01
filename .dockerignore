@@ -1,0 +1,24 @@
+# Local virtualenvs and caches are never needed in the image.
+.venv/
+venv/
+__pycache__/
+**/__pycache__/
+*.pyc
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# VCS and editor metadata.
+.git/
+.gitignore
+.vscode/
+.idea/
+
+# Local data / databases (the container uses mounted volumes).
+data/
+*.db
+*.db-wal
+*.db-shm
+
+# OS files.
+.DS_Store

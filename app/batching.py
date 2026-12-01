@@ -14,9 +14,11 @@ Nothing in this module touches the database or the network.
 from __future__ import annotations
 
 import hashlib
+import json
 import random
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any, Mapping, Sequence
 
 from PIL import Image, UnidentifiedImageError
 
@@ -42,6 +44,73 @@ class BadImageError(Exception):
 
 
 @dataclass(frozen=True)
+class AnnotationBox:
+    """One annotated box in **original image pixel coordinates**.
+
+    ``(x, y)`` is the top-left corner and ``width``/``height`` are positive
+    extents; the box covers the half-open rectangle
+    ``[x, x + width) × [y, y + height)``. ``category`` is the annotator's
+    label (a non-empty string or an integer class id) and is preserved
+    unchanged through projection.
+    """
+
+    category: str | int
+    x: int
+    y: int
+    width: int
+    height: int
+
+    def as_tuple(self) -> tuple[Any, int, int, int, int]:
+        return (self.category, self.x, self.y, self.width, self.height)
+
+
+@dataclass(frozen=True)
+class Detection:
+    """A box after projection into the 224×224 crop coordinate system.
+
+    Coordinates are crop-relative pixels (the crop's top-left is ``(0, 0)``)
+    and the rectangle is the intersection of the original annotation with the
+    actual crop window, clipped to the crop and guaranteed to have positive
+    area.
+    """
+
+    category: str | int
+    x: int
+    y: int
+    width: int
+    height: int
+
+    def as_tuple(self) -> tuple[Any, int, int, int, int]:
+        return (self.category, self.x, self.y, self.width, self.height)
+
+
+def project_box_to_crop(
+    box: AnnotationBox, left: int, top: int, crop_size: int = CROP_SIZE
+) -> Detection | None:
+    """Intersect an original-image box with the crop window.
+
+    The crop window is ``[left, left + crop_size) × [top, top + crop_size)``
+    in original pixels. Only the overlapping part with positive area is
+    returned, expressed in crop coordinates. Boxes that do not overlap (or
+    merely touch on an edge, giving zero area) yield ``None`` and are omitted
+    from the batch response.
+    """
+    ix1 = max(box.x, left)
+    iy1 = max(box.y, top)
+    ix2 = min(box.x + box.width, left + crop_size)
+    iy2 = min(box.y + box.height, top + crop_size)
+    if ix2 - ix1 <= 0 or iy2 - iy1 <= 0:
+        return None
+    return Detection(
+        category=box.category,
+        x=ix1 - left,
+        y=iy1 - top,
+        width=ix2 - ix1,
+        height=iy2 - iy1,
+    )
+
+
+@dataclass(frozen=True)
 class BatchItem:
     filename: str
     width: int
@@ -50,6 +119,9 @@ class BatchItem:
     top: int
     sha256: str
     png_bytes: bytes
+    # Projected detections for detection-mode sessions; empty for plain crop
+    # sessions, negative samples, and boxes that miss the crop window.
+    detections: tuple[Detection, ...] = field(default_factory=tuple)
 
 
 @dataclass(frozen=True)
@@ -57,6 +129,9 @@ class BatchResult:
     batch_idx: int
     items: list[BatchItem]
     sha256: str
+    # Deterministic digest of the projected annotation boxes (None in crop
+    # mode), so training can compare annotation payloads across retries.
+    detections_sha256: str | None = None
 
 
 def list_image_files(image_dir: Path) -> list[Path]:
@@ -110,6 +185,16 @@ def _load_and_crop(path: Path, left: int, top: int) -> bytes:
         return buf.getvalue()
 
 
+def detections_digest(items: Sequence[BatchItem]) -> str:
+    """Stable hash of every item's projected boxes, in batch/slot order."""
+    payload = [
+        [item.filename, [d.as_tuple() for d in item.detections]]
+        for item in items
+    ]
+    blob = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
 def build_batch(
     image_dir: Path,
     *,
@@ -117,8 +202,15 @@ def build_batch(
     batch_size: int,
     batch_idx: int,
     build_delay: float = 0.0,
+    annotations: Mapping[str, Sequence[AnnotationBox]] | None = None,
 ) -> BatchResult:
     """Build one batch deterministically.
+
+    When ``annotations`` is provided (detection mode), each original-image
+    box is intersected with the deterministic crop window and the overlapping
+    area is returned in crop coordinates on the corresponding item. The
+    annotation map is keyed by sample basename and is expected to come from
+    the session's pinned published annotation version.
 
     Raises :class:`BadImageError` (with all bad filenames in the batch)
     instead of returning partial data. The caller is expected to retry the
@@ -144,7 +236,7 @@ def build_batch(
             with Image.open(path) as probe:
                 probe.load()
                 width, height = probe.size
-        except (UnidentifiedImageError, OSError, ValueError) as exc:
+        except (UnidentifiedImageError, OSError, ValueError):
             bad.append(path.name)
             continue
         if width < CROP_SIZE or height < CROP_SIZE:
@@ -157,6 +249,14 @@ def build_batch(
         except (UnidentifiedImageError, OSError, ValueError):
             bad.append(path.name)
             continue
+        detections: tuple[Detection, ...] = ()
+        if annotations is not None:
+            projected: list[Detection] = []
+            for box in annotations.get(path.name, ()):  # type: ignore[union-attr]
+                detection = project_box_to_crop(box, left, top)
+                if detection is not None:
+                    projected.append(detection)
+            detections = tuple(projected)
         items.append(
             BatchItem(
                 filename=path.name,
@@ -166,6 +266,7 @@ def build_batch(
                 top=top,
                 sha256=hashlib.sha256(png).hexdigest(),
                 png_bytes=png,
+                detections=detections,
             )
         )
 
@@ -182,7 +283,13 @@ def build_batch(
     digest = hashlib.sha256(
         b"|".join(item.sha256.encode("ascii") for item in items)
     ).hexdigest()
-    return BatchResult(batch_idx=batch_idx, items=items, sha256=digest)
+    det_digest = detections_digest(items) if annotations is not None else None
+    return BatchResult(
+        batch_idx=batch_idx,
+        items=items,
+        sha256=digest,
+        detections_sha256=det_digest,
+    )
 
 
 def total_batches(image_dir: Path, batch_size: int) -> int:

@@ -1,0 +1,32 @@
+{
+  "note": "示例整套标注：键为样本文件名（与 samples/ 一一对应），每个框给出类别和原图像素边界 x/y/width/height；负样本为空列表。用 `curl -X POST localhost:8000/annotation-versions -H 'Content-Type: application/json' -d @scripts/example_annotations.json` 发布。",
+  "annotations": {
+    "sample_00.png": [
+      {"category": "block", "x": 24, "y": 24, "width": 96, "height": 96},
+      {"category": "block", "x": 150, "y": 180, "width": 80, "height": 64}
+    ],
+    "sample_01.png": [
+      {"category": "stripe", "x": 10, "y": 200, "width": 200, "height": 40}
+    ],
+    "sample_02.png": [],
+    "sample_03.png": [
+      {"category": "block", "x": 40, "y": 40, "width": 120, "height": 120}
+    ],
+    "sample_04.png": [
+      {"category": "block", "x": 300, "y": 200, "width": 120, "height": 120}
+    ],
+    "sample_05.png": [],
+    "sample_06.png": [
+      {"category": "stripe", "x": 0, "y": 0, "width": 288, "height": 32}
+    ],
+    "sample_07.png": [
+      {"category": "block", "x": 200, "y": 120, "width": 160, "height": 120}
+    ],
+    "sample_08.png": [
+      {"category": "block", "x": 60, "y": 300, "width": 150, "height": 120}
+    ],
+    "sample_09.png": [
+      {"category": "stripe", "x": 100, "y": 300, "width": 200, "height": 60}
+    ]
+  }
+}
